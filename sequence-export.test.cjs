@@ -77,10 +77,17 @@ test('sequence export joins ordered clips, handles silent clips, and cleans up',
     const migration = source.slice(migrationStart, source.indexOf('\n  }', migrationStart) + 4);
     vm.runInContext(migration, context);
     vm.runInContext(migration, context);
+    const rangeMigrationStart = source.indexOf("  for (const column of ['in_seconds', 'out_seconds'])");
+    const rangeMigration = source.slice(rangeMigrationStart, source.indexOf('\n  }', rangeMigrationStart) + 4);
+    vm.runInContext(rangeMigration, context);
+    vm.runInContext(rangeMigration, context);
     vm.runInContext(source.slice(source.indexOf('function getVideoExportSequenceById('), source.indexOf('function deleteVideoExportSequence(')), context);
     assert.equal(context.getVideoExportSequenceById(1).clips[0].playback_speed, 1);
     const saved = context.saveVideoExportSequence({ name: 'Speeds', exportedVideoIds: [1, 1], playbackSpeeds: [0.5, 0.8] });
     assert.deepEqual(Array.from(saved.clips, (clip) => clip.playback_speed), [0.5, 0.8]);
+    const trimmed = context.saveVideoExportSequence({ name: 'Trimmed', exportedVideoIds: [1, 1], slotRanges: [{ inSeconds: 0.1, outSeconds: 0.3 }, { inSeconds: 0.2, outSeconds: null }] });
+    assert.deepEqual(Array.from(trimmed.clips, (clip) => [clip.in_seconds, clip.out_seconds]), [[0.1, 0.3], [0.2, null]]);
+    assert.throws(() => context.saveVideoExportSequence({ name: 'Bad range', exportedVideoIds: [1], slotRanges: [{ inSeconds: 2, outSeconds: 1 }] }), /Out point/);
     assert.throws(() => context.saveVideoExportSequence({ name: 'Bad', exportedVideoIds: [1], playbackSpeeds: [0] }), /slot speed/);
     await assert.rejects(context.exportVideoSequence({ exportedVideoIds: [1], playbackSpeeds: [NaN] }), /slot speed/);
     await assert.rejects(context.exportVideoSequence({ exportedVideoIds: [] }), /Add clips/);
@@ -116,6 +123,10 @@ test('sequence export joins ordered clips, handles silent clips, and cleans up',
       assert.ok(Math.abs(Number(probe.format.duration) - expected) < 0.3, `Mixed speeds ${speeds}: ${probe.format.duration}, expected ${expected}`);
     }
     fs.writeFileSync(second, 'invalid video');
+    const trimmedOutput = await context.exportVideoSequence({ exportedVideoIds: [1, 1], playbackSpeeds: [1, 0.5], slotRanges: [{ inSeconds: 2, outSeconds: 4 }, { inSeconds: 5, outSeconds: 7 }], name: 'Trimmed mixed speeds' });
+    outputs.push(trimmedOutput.outputPath);
+    const trimmedMetadata = JSON.parse(execFileSync(ffprobe, ['-v', 'error', '-show_streams', '-of', 'json', trimmedOutput.outputPath], { encoding: 'utf8', windowsHide: true }));
+    for (const stream of trimmedMetadata.streams) assert.ok(Math.abs(Number(stream.duration) - 6) < 0.2, `Trimmed ${stream.codec_type} duration ${stream.duration}`);
     await assert.rejects(context.exportVideoSequence({ exportedVideoIds: [1, 2] }));
     assert.deepEqual(fs.readdirSync(path.join(root, 'exported_sequences')).sort(), outputs.map((file) => path.basename(file)).sort());
   } finally {

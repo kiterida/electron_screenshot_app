@@ -333,6 +333,33 @@ function App() {
     setSequenceClips((prev) => prev.filter((_clip, index) => index !== slotIndex));
   };
 
+  const setSlotPoint = (index, point) => {
+    const preview = document.getElementById(`slot-preview-${index}`);
+    const clip = sequenceClips[index];
+    if (!preview || !Number.isFinite(preview.duration)) return;
+    const time = Math.min(preview.duration, Math.max(0, preview.currentTime));
+    const start = point === 'in_seconds' ? time : (clip.in_seconds ?? 0);
+    const end = point === 'out_seconds' ? time : (clip.out_seconds ?? preview.duration);
+    if (start >= end) {
+      showSnackbar('The Out point must be after the In point.', 'warning');
+      return;
+    }
+    setSequenceClips((clips) => clips.map((item, slot) => slot === index ? { ...item, [point]: time } : item));
+  };
+
+  const finishSequenceSlot = (video) => {
+    if (!isSequencePlaybackActive || video.dataset.slotFinished === 'true') return;
+    video.dataset.slotFinished = 'true';
+    video.pause();
+    if (sequencePlaybackIndex < sequenceClips.length - 1) {
+      sequenceAutoPlayPendingRef.current = true;
+      setSequencePlaybackIndex(sequencePlaybackIndex + 1);
+    } else {
+      stopSequencePlayback();
+      showSnackbar('Sequence playback finished.', 'success');
+    }
+  };
+
   const clearSequenceBuilder = () => {
     stopSequencePlayback();
     setSequenceClips([]);
@@ -362,6 +389,7 @@ function App() {
       const result = await window.electronAPI.exportVideoSequence({
         exportedVideoIds: sequenceClips.map((clip) => clip.id),
         playbackSpeeds: sequenceClips.map((clip) => clip.playback_speed ?? 1),
+        slotRanges: sequenceClips.map((clip) => ({ inSeconds: clip.in_seconds ?? 0, outSeconds: clip.out_seconds ?? null })),
         name: sequenceNameInput.trim() || currentVideoName || 'Sequence',
       });
       showSnackbar(`Sequence exported to ${result.outputPath}`, 'success');
@@ -540,6 +568,7 @@ function App() {
         name: trimmedName,
         exportedVideoIds: sequenceClips.map((clip) => clip.id),
         playbackSpeeds: sequenceClips.map((clip) => clip.playback_speed ?? 1),
+        slotRanges: sequenceClips.map((clip) => ({ inSeconds: clip.in_seconds ?? 0, outSeconds: clip.out_seconds ?? null })),
       });
 
       setSelectedSavedSequenceId(savedSequence?.id || null);
@@ -2236,8 +2265,15 @@ function App() {
                 src={`file://${playerSourcePath}`}
                 controls
                 muted={isMuted}
-                onTimeUpdate={(e) => setCurrentVideoTime(e.currentTarget.currentTime)}
+                onTimeUpdate={(e) => {
+                  setCurrentVideoTime(e.currentTarget.currentTime);
+                  if (isSequencePlaybackActive && activeSequenceClip.out_seconds != null && e.currentTarget.currentTime >= activeSequenceClip.out_seconds) finishSequenceSlot(e.currentTarget);
+                }}
+                onSeeking={(e) => {
+                  if (isSequencePlaybackActive && e.currentTarget.currentTime < (activeSequenceClip.in_seconds ?? 0)) e.currentTarget.currentTime = activeSequenceClip.in_seconds;
+                }}
                 onLoadedMetadata={(e) => {
+                  if (isSequencePlaybackActive) e.currentTarget.currentTime = activeSequenceClip.in_seconds ?? 0;
                   setCurrentVideoTime(e.currentTarget.currentTime || 0);
                   e.currentTarget.playbackRate = isSequencePlaybackActive ? currentSlotSpeed * activeSequencePlaybackRate : 1;
 
@@ -2246,20 +2282,7 @@ function App() {
                     e.currentTarget.play().catch(() => {});
                   }
                 }}
-                onEnded={() => {
-                  if (!isSequencePlaybackActive) {
-                    return;
-                  }
-
-                  if (sequencePlaybackIndex < sequenceClips.length - 1) {
-                    sequenceAutoPlayPendingRef.current = true;
-                    setSequencePlaybackIndex((prev) => (prev == null ? prev : prev + 1));
-                    return;
-                  }
-
-                  stopSequencePlayback();
-                  showSnackbar('Sequence playback finished.', 'success');
-                }}
+                onEnded={(e) => finishSequenceSlot(e.currentTarget)}
                 style={{
                   width: '100%',
                   maxHeight: '72vh',
@@ -2851,7 +2874,15 @@ function App() {
                     {clip ? (
                       <Box>
                         <video
+                          id={`slot-preview-${slotIndex}`}
                           src={`file://${clip.file_path}`}
+                          onPlay={(event) => {
+                            const video = event.currentTarget;
+                            if (video.currentTime < (clip.in_seconds ?? 0) || video.currentTime >= (clip.out_seconds ?? video.duration)) video.currentTime = clip.in_seconds ?? 0;
+                          }}
+                          onTimeUpdate={(event) => {
+                            if (!event.currentTarget.paused && clip.out_seconds != null && event.currentTarget.currentTime >= clip.out_seconds) event.currentTarget.pause();
+                          }}
                           ref={(element) => { if (element) element.playbackRate = clip.playback_speed ?? 1; }}
                           onLoadedMetadata={(event) => { event.currentTarget.playbackRate = clip.playback_speed ?? 1; }}
                           controls
@@ -2865,6 +2896,14 @@ function App() {
                           }}
                         />
                         <Box sx={{ p: 1 }}>
+                          <Typography variant="caption" display="block">
+                            In: {(clip.in_seconds ?? 0).toFixed(2)}s · Out: {clip.out_seconds == null ? 'End' : `${clip.out_seconds.toFixed(2)}s`}
+                          </Typography>
+                          <Stack direction="row" spacing={1}>
+                            <Button size="small" onClick={() => setSlotPoint(slotIndex, 'in_seconds')}>Set In</Button>
+                            <Button size="small" onClick={() => setSlotPoint(slotIndex, 'out_seconds')}>Set Out</Button>
+                            <Button size="small" onClick={() => setSequenceClips((clips) => clips.map((item, index) => index === slotIndex ? { ...item, in_seconds: null, out_seconds: null } : item))}>Reset</Button>
+                          </Stack>
                           <Typography variant="body2" sx={{ fontWeight: 700, wordBreak: 'break-word' }}>
                             {clip.file_name}
                           </Typography>

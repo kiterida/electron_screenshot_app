@@ -185,6 +185,11 @@ function ensureDatabaseSchema(database) {
   if (!database.prepare('PRAGMA table_info(video_export_sequence_items)').all().some((column) => column.name === 'playback_speed')) {
     database.exec('ALTER TABLE video_export_sequence_items ADD COLUMN playback_speed REAL NOT NULL DEFAULT 1');
   }
+  for (const column of ['in_seconds', 'out_seconds']) {
+    if (!database.prepare('PRAGMA table_info(video_export_sequence_items)').all().some((field) => field.name === column)) {
+      database.exec(`ALTER TABLE video_export_sequence_items ADD COLUMN ${column} REAL`);
+    }
+  }
 
   database.prepare(`
     CREATE TABLE IF NOT EXISTS displayed_screenshots (
@@ -1412,6 +1417,8 @@ function getVideoExportSequenceById(sequenceId) {
     SELECT
       i.position,
       i.playback_speed,
+      i.in_seconds,
+      i.out_seconds,
       v.*
     FROM video_export_sequence_items i
     INNER JOIN exported_videos v
@@ -1426,7 +1433,7 @@ function getVideoExportSequenceById(sequenceId) {
   };
 }
 
-function saveVideoExportSequence({ sequenceId = null, name, exportedVideoIds, playbackSpeeds }) {
+function saveVideoExportSequence({ sequenceId = null, name, exportedVideoIds, playbackSpeeds, slotRanges }) {
   const trimmedName = String(name || '').trim();
   const normalizedIds = Array.isArray(exportedVideoIds)
     ? exportedVideoIds.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)
@@ -1441,6 +1448,7 @@ function saveVideoExportSequence({ sequenceId = null, name, exportedVideoIds, pl
   }
   if (normalizedIds.length !== exportedVideoIds.length) throw new Error('Invalid sequence clip IDs.');
   const speeds = normalizeSequenceSpeeds(playbackSpeeds, normalizedIds.length);
+  const ranges = normalizeSequenceRanges(slotRanges, normalizedIds.length);
 
   const saveTransaction = db.transaction(() => {
     let resolvedSequenceId = sequenceId ? Number(sequenceId) : null;
@@ -1500,8 +1508,8 @@ function saveVideoExportSequence({ sequenceId = null, name, exportedVideoIds, pl
     `).run(resolvedSequenceId);
 
     const insertItem = db.prepare(`
-      INSERT INTO video_export_sequence_items (sequence_id, position, exported_video_id, playback_speed)
-      VALUES (?, ?, ?, ?)
+      INSERT INTO video_export_sequence_items (sequence_id, position, exported_video_id, playback_speed, in_seconds, out_seconds)
+      VALUES (?, ?, ?, ?, ?, ?)
     `);
 
     normalizedIds.forEach((exportedVideoId, index) => {
@@ -1515,7 +1523,7 @@ function saveVideoExportSequence({ sequenceId = null, name, exportedVideoIds, pl
         throw new Error(`Exported video ${exportedVideoId} could not be found.`);
       }
 
-      insertItem.run(resolvedSequenceId, index, exportedVideoId, speeds[index]);
+      insertItem.run(resolvedSequenceId, index, exportedVideoId, speeds[index], ranges[index].inSeconds, ranges[index].outSeconds);
     });
 
     return getVideoExportSequenceById(resolvedSequenceId);
@@ -2455,6 +2463,20 @@ function normalizeSequenceSpeeds(speeds, count) {
   return speeds;
 }
 
+function normalizeSequenceRanges(ranges, count) {
+  if (ranges === undefined) return Array.from({ length: count }, () => ({ inSeconds: 0, outSeconds: null }));
+  if (!Array.isArray(ranges) || ranges.length !== count) throw new Error('Invalid slot ranges.');
+  return ranges.map((range) => {
+    const start = range?.inSeconds ?? 0;
+    const end = range?.outSeconds ?? null;
+    if (typeof start !== 'number' || !Number.isFinite(start) || start < 0 ||
+        (end !== null && (typeof end !== 'number' || !Number.isFinite(end) || end <= start))) {
+      throw new Error('Each slot Out point must be after its In point.');
+    }
+    return { inSeconds: start, outSeconds: end };
+  });
+}
+
 function sequenceAudioTempo(speed) {
   const filters = [];
   while (speed < 0.5) {
@@ -2465,12 +2487,13 @@ function sequenceAudioTempo(speed) {
   return filters.join(',');
 }
 
-async function exportVideoSequence({ exportedVideoIds, name, playbackSpeeds } = {}, reportProgress = () => {}) {
+async function exportVideoSequence({ exportedVideoIds, name, playbackSpeeds, slotRanges } = {}, reportProgress = () => {}) {
   if (!Array.isArray(exportedVideoIds) || exportedVideoIds.length === 0) {
     throw new Error('Add clips to the sequence before exporting.');
   }
   const lookup = db.prepare('SELECT * FROM exported_videos WHERE id = ?');
   const speeds = normalizeSequenceSpeeds(playbackSpeeds, exportedVideoIds.length);
+  const ranges = normalizeSequenceRanges(slotRanges, exportedVideoIds.length);
   const clips = exportedVideoIds.map((id) => {
     const clip = Number.isSafeInteger(id) ? lookup.get(id) : null;
     if (!clip || !fs.existsSync(clip.file_path)) {
@@ -2502,7 +2525,10 @@ async function exportVideoSequence({ exportedVideoIds, name, playbackSpeeds } = 
       temporaryFiles.push(normalizedPath);
       const [width, height] = dimensions;
       const speed = speeds[index];
-      const outputDuration = duration / speed;
+      const start = ranges[index].inSeconds;
+      const end = Math.min(ranges[index].outSeconds ?? duration, duration);
+      if (start >= end) throw new Error(`Slot ${index + 1}: In point is outside the video duration.`);
+      const outputDuration = (end - start) / speed;
       const videoOnlyPath = path.join(tempFolder, `${index}-video.mp4`);
       const audioOnlyPath = path.join(tempFolder, `${index}-audio.m4a`);
       temporaryFiles.push(videoOnlyPath, audioOnlyPath);
@@ -2511,7 +2537,7 @@ async function exportVideoSequence({ exportedVideoIds, name, playbackSpeeds } = 
       await runSequenceTool(ffmpegExecutable, [
         '-hide_banner', '-loglevel', 'error', '-nostdin', '-n', '-i', clips[index].file_path,
         '-map', '0:v:0', '-an',
-        '-vf', `setpts=(PTS-STARTPTS)/${speed},scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,tpad=stop_mode=clone:stop_duration=${1 / speed},trim=duration=${outputDuration}`,
+        '-vf', `trim=start=${start}:end=${end},setpts=(PTS-STARTPTS)/${speed},scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,tpad=stop_mode=clone:stop_duration=${1 / speed},trim=duration=${outputDuration}`,
         '-c:v', 'libx264', '-preset', 'fast', '-crf', '18', '-pix_fmt', 'yuv420p',
         '-t', String(outputDuration), videoOnlyPath,
       ], (seconds) => reportProgress({ stage: 'clip', clip: index + 1, total: clips.length, percent: Math.min(90, Math.round(seconds / outputDuration * 90)) }));
@@ -2519,7 +2545,7 @@ async function exportVideoSequence({ exportedVideoIds, name, playbackSpeeds } = 
         '-hide_banner', '-loglevel', 'error', '-nostdin', '-n',
         ...(hasAudio ? ['-i', clips[index].file_path] : ['-f', 'lavfi', '-i', `anullsrc=r=48000:cl=stereo:d=${outputDuration}`]),
         '-map', '0:a:0', '-vn',
-        '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-af', `asetpts=PTS-STARTPTS,${hasAudio ? sequenceAudioTempo(speed) + ',' : ''}apad=whole_dur=${outputDuration},atrim=duration=${outputDuration}`,
+        '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-af', `${hasAudio ? `atrim=start=${start}:end=${end},` : ''}asetpts=PTS-STARTPTS,${hasAudio ? sequenceAudioTempo(speed) + ',' : ''}apad=whole_dur=${outputDuration},atrim=duration=${outputDuration}`,
         '-t', String(outputDuration), audioOnlyPath,
       ], (seconds) => reportProgress({ stage: 'clip', clip: index + 1, total: clips.length, percent: Math.min(99, 90 + Math.round(seconds / outputDuration * 9)) }));
       await runSequenceTool(ffmpegExecutable, [
