@@ -1011,7 +1011,9 @@ function getRandomUnseenScreenshotIds(limit) {
     FROM screenshots
     WHERE is_ignored = 0
       AND has_been_displayed = 0
-  `).all().map((row) => row.id);
+    ORDER BY RANDOM()
+    LIMIT ?
+  `).all(limit).map((row) => row.id);
 
   if (ids.length === 0) {
     db.prepare(`
@@ -1026,15 +1028,12 @@ function getRandomUnseenScreenshotIds(limit) {
       FROM screenshots
       WHERE is_ignored = 0
         AND has_been_displayed = 0
-    `).all().map((row) => row.id);
+      ORDER BY RANDOM()
+      LIMIT ?
+    `).all(limit).map((row) => row.id);
   }
 
-  for (let index = ids.length - 1; index > 0; index -= 1) {
-    const randomIndex = Math.floor(Math.random() * (index + 1));
-    [ids[index], ids[randomIndex]] = [ids[randomIndex], ids[index]];
-  }
-
-  return ids.slice(0, limit);
+  return ids;
 }
 
 function getRandomUnseenScreenshots(limit) {
@@ -1613,8 +1612,8 @@ ipcMain.handle('insert-screenshot', async (event, { mediaItemId, screenshotPath,
 
 ipcMain.handle('get-screenshots-for-media-item', async (event, mediaItemId, limit = 100) => {
   try {
-    const screenshotFolder = getSetting('screenshot_folder');
-    syncScreenshotsFromFolder(screenshotFolder);
+    // Reads use the existing index. Folder imports and screenshot creation
+    // update it separately; rescanning here blocks every image request.
     return getScreenshotsForMediaItem(mediaItemId, limit);
   } catch (error) {
     console.error('Failed to load screenshots for media item:', error);

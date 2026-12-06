@@ -111,7 +111,6 @@ function App() {
   const [managedTopScreenshotIds, setManagedTopScreenshotIds] = useState([]);
   const [selectedTopScreenSlot, setSelectedTopScreenSlot] = useState(null);
   const [openMediaTable, setOpenMediaTable] = useState(false);
-  const [randomStartupComplete, setRandomStartupComplete] = useState(false);
   const [mediaItemsLoading, setMediaItemsLoading] = useState(false);
 
   const [screenshotsPerRow, setScreenshotsPerRow] = useState(4);
@@ -721,7 +720,6 @@ function App() {
       randomLoadSequenceRef.current = 0;
       setRandomResults([]);
       setRandomLoading(false);
-      setRandomStartupComplete(true);
       return;
     }
 
@@ -897,29 +895,38 @@ function App() {
   };
 
   useEffect(() => {
+    const pending = [];
+    let active = 0;
+    let disposed = false;
+    const loadImage = (data) => {
+      active += 1;
+      const image = new Image();
+      const finish = () => {
+        active -= 1;
+        if (!disposed && data.requestId === randomLoadSequenceRef.current) {
+          setRandomResults((prev) => [...prev, data.item]);
+          recordDisplayedScreenshots([data.item.id]).catch(console.error);
+        }
+        drain();
+      };
+      image.onload = finish;
+      image.onerror = finish;
+      image.src = `file://${data.item.file_path}`;
+    };
+    const drain = () => {
+      while (!disposed && active < 4 && pending.length) {
+        const data = pending.shift();
+        if (data.requestId !== randomLoadSequenceRef.current) continue;
+        loadImage(data);
+      }
+    };
     const handleItem = (data) => {
       if (data.requestId !== randomLoadSequenceRef.current) {
         return;
       }
 
-      const image = new Image();
-      image.onload = () => {
-        if (data.requestId !== randomLoadSequenceRef.current) {
-          return;
-        }
-        setRandomResults((prev) => [...prev, data.item]);
-      };
-      image.onerror = () => {
-        if (data.requestId !== randomLoadSequenceRef.current) {
-          return;
-        }
-        setRandomResults((prev) => [...prev, data.item]);
-      };
-      image.src = `file://${data.item.file_path}`;
-
-      recordDisplayedScreenshots([data.item.id]).catch((recordError) => {
-        console.error('recordDisplayedScreenshots failed:', recordError);
-      });
+      pending.push(data);
+      drain();
     };
 
     const handleComplete = (data) => {
@@ -927,7 +934,6 @@ function App() {
         return;
       }
 
-      setRandomStartupComplete(true);
       setRandomLoading(false);
       console.log(`Random screenshot stream complete: ${data.count} item(s).`);
     };
@@ -937,14 +943,20 @@ function App() {
         return;
       }
 
-      setRandomStartupComplete(true);
       setRandomLoading(false);
       console.error('Random screenshot stream failed:', data.message);
     };
 
-    window.electronAPI.onRandomScreenshotStreamItem(handleItem);
-    window.electronAPI.onRandomScreenshotStreamComplete(handleComplete);
-    window.electronAPI.onRandomScreenshotStreamError(handleError);
+    const unsubscribe = [
+      window.electronAPI.onRandomScreenshotStreamItem(handleItem),
+      window.electronAPI.onRandomScreenshotStreamComplete(handleComplete),
+      window.electronAPI.onRandomScreenshotStreamError(handleError),
+    ];
+    return () => {
+      disposed = true;
+      pending.length = 0;
+      unsubscribe.forEach((remove) => remove());
+    };
   }, []);
 
   useEffect(() => {
@@ -1085,12 +1097,12 @@ function App() {
 
     const enrichedItems = [];
 
-    for (let index = 0; index < items.length; index += batchSize) {
+    for (let index = 0; index < items.length;) {
       if (mediaLoadSequenceRef.current !== loadSequence) {
         return [];
       }
 
-      const batch = items.slice(index, index + batchSize);
+      const batch = items.slice(index, index + (index === 0 ? 1 : batchSize));
       const enrichedBatch = await Promise.all(batch.map((item) => enrichMediaItem(item, settings)));
 
       if (mediaLoadSequenceRef.current !== loadSequence) {
@@ -1099,6 +1111,7 @@ function App() {
 
       enrichedItems.push(...enrichedBatch);
       setMediaItems((prev) => [...prev, ...enrichedBatch]);
+      index += batch.length;
 
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
@@ -1302,15 +1315,8 @@ function App() {
   };
 
   useEffect(() => {
-      const loadApp = async () => {
-        if (!randomStartupComplete) {
-          return;
-        }
-      refreshStartupMediaItems();
-    };
-
-    loadApp();
-  }, [randomStartupComplete]);
+    refreshStartupMediaItems();
+  }, []);
 
 
   // useEffect(() => {

@@ -23,9 +23,21 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getRandomUnseenScreenshots: (limit) => ipcRenderer.invoke('get-random-unseen-screenshots', limit),
   startRandomScreenshotStream: (payload) => ipcRenderer.send('start-random-screenshot-stream', payload),
   cancelRandomScreenshotStream: (requestId) => ipcRenderer.send('cancel-random-screenshot-stream', requestId),
-  onRandomScreenshotStreamItem: (callback) => ipcRenderer.on('random-screenshot-stream-item', (event, data) => callback(data)),
-  onRandomScreenshotStreamComplete: (callback) => ipcRenderer.on('random-screenshot-stream-complete', (event, data) => callback(data)),
-  onRandomScreenshotStreamError: (callback) => ipcRenderer.on('random-screenshot-stream-error', (event, data) => callback(data)),
+  onRandomScreenshotStreamItem: (callback) => {
+    const listener = (event, data) => callback(data);
+    ipcRenderer.on('random-screenshot-stream-item', listener);
+    return () => ipcRenderer.removeListener('random-screenshot-stream-item', listener);
+  },
+  onRandomScreenshotStreamComplete: (callback) => {
+    const listener = (event, data) => callback(data);
+    ipcRenderer.on('random-screenshot-stream-complete', listener);
+    return () => ipcRenderer.removeListener('random-screenshot-stream-complete', listener);
+  },
+  onRandomScreenshotStreamError: (callback) => {
+    const listener = (event, data) => callback(data);
+    ipcRenderer.on('random-screenshot-stream-error', listener);
+    return () => ipcRenderer.removeListener('random-screenshot-stream-error', listener);
+  },
   getIgnoredScreenshots: () => ipcRenderer.invoke('get-ignored-screenshots'),
   migrateScreenshotsFromFolder: () => ipcRenderer.invoke('migrate-screenshots-from-folder'),
   markScreenshotDisplayed: (screenshotIds) => ipcRenderer.invoke('mark-screenshot-displayed', screenshotIds),
