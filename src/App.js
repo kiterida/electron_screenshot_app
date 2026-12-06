@@ -46,6 +46,7 @@ import SettingsDialog from './components/SettingsDialog';
 import SearchDialog from './components/SearchDialog';
 import MediaTableDialog from './components/MediaTableDialog';
 import MediaListsDialog from './components/MediaListsDialog';
+import MediaListTooltip, { MediaImage } from './components/MediaListTooltip';
 
 function formatTime(seconds) {
   const pad = (n) => (n < 10 ? '0' + n : n);
@@ -1999,6 +2000,26 @@ function App() {
         }
 
         showSnackbar(`Created "${createdSection.name}".`, 'success');
+      } else if (data.command === 'remove-media-item-from-current-list') {
+        if (!data.currentListId || !data.mediaItemId) return;
+        try {
+          await window.electronAPI.removeMediaItemFromList({
+            listId: data.currentListId,
+            mediaItemId: data.mediaItemId,
+          });
+          const selectedListId = selectedMediaListIdRef.current;
+          const addToListId = activeAddToListIdRef.current;
+          await refreshMediaLists(selectedListId, addToListId);
+          if (Number(selectedListId) === Number(data.currentListId)) {
+            refreshSelectedMediaListItems(selectedListId, {
+              showEntireLibrary: Boolean(selectedListId) && addToListId === selectedListId,
+            });
+          }
+          showSnackbar(`Removed item from "${data.currentListName || 'current list'}".`, 'success');
+        } catch (error) {
+          console.error('Failed to remove item from current list:', error);
+          showSnackbar('Failed to remove item from current list.', 'error');
+        }
       } else if (data.command === 'move-media-item-to-list' || data.command === 'add-media-item-to-list') {
         await window.electronAPI.addMediaItemToList({
           listId: data.targetListId,
@@ -2556,7 +2577,7 @@ function App() {
                       <Box sx={{ maxHeight: 260, overflowY: 'auto', p: 0.5 }}>
                         <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1.25 }}>
                           {screenshots.map((shot, idx) => (
-                            <img
+                            <MediaImage mediaItemId={currentMediaItemId}
                               key={idx}
                               src={`file://${shot.path}`}
                               style={{
@@ -3193,7 +3214,7 @@ function App() {
                     </div>
                     {slotShot ? (
                       <>
-                        <img
+                        <MediaImage mediaItemId={topMediaItem?.id}
                           src={`file://${slotShot.file_path || slotShot.path}`}
                           alt={slotShot.file_name || slotShot.name || `slot-${index + 1}`}
                           style={{ width: '100%', height: 64, objectFit: 'cover', borderRadius: 8, display: 'block' }}
@@ -3253,7 +3274,7 @@ function App() {
                   });
                 }}
               >
-                <img
+                <MediaImage mediaItemId={mediaItem?.id || topMediaItem?.id}
                   src={`file://${screenshotPath}`}
                   alt=""
                   style={{ width: '100%', height: '100%', objectFit: 'cover', cursor: 'pointer' }}
@@ -3340,7 +3361,7 @@ function App() {
               });
             }}
           >
-          <img
+          <MediaImage mediaItemId={mediaItem?.id}
             src={`file://${screenshotPath}`}
             alt=""
             style={{ width: '100%', height: '100%', objectFit: 'cover', cursor: 'pointer' }}
@@ -3431,6 +3452,7 @@ function App() {
                 {item.screenshots.map((shot, i) => {
                   const seconds = Number.isFinite(shot.timestampSeconds) ? shot.timestampSeconds : 0;
                   return (
+                    <MediaListTooltip key={i} mediaItemId={item.id}>
                     <div
                       key={i}
                       style={{ flex: '1 0 auto', height: 'auto', maxWidth: `calc(100% / ${screenshotsPerRow})`, objectFit: 'contain', cursor: 'pointer' }}
@@ -3465,6 +3487,7 @@ function App() {
                         />
                       )}
                     </div>
+                    </MediaListTooltip>
                   );
                 })}
               </div>
@@ -3646,7 +3669,7 @@ function App() {
             <h3>Screenshots</h3>
             <div style={{ display: 'flex', flexWrap: 'wrap' }}>
               {screenshots.map((shot, idx) => (
-                <img
+                <MediaImage mediaItemId={currentMediaItemId}
                   key={idx}
                   src={`file://${shot.path}`}
                   style={{ width: 160, margin: 5, cursor: 'pointer' }}

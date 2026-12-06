@@ -27,6 +27,7 @@ let db;
 let currentDbPath;
 let requestedDbPath = null;
 const activeRandomScreenshotStreams = new Map();
+const { buildRecentListMenu } = require('./recentListMenu');
 
 function getDbConfigPath() {
   return path.join(app.getPath('userData'), 'db-config.json');
@@ -1579,6 +1580,16 @@ ipcMain.handle('get-media-items', async (event, limit, offset) => {
   return getAllMediaItemsOrdered(limit, offset);
 });
 
+ipcMain.handle('get-lists-for-media-item', (event, mediaItemId) => {
+  return db.prepare(`
+    SELECT ml.id, ml.name
+    FROM media_lists ml
+    INNER JOIN media_list_items mli ON mli.list_id = ml.id
+    WHERE mli.media_item_id = ?
+    ORDER BY ml.name COLLATE NOCASE, ml.id
+  `).all(mediaItemId);
+});
+
 ipcMain.handle('get-or-create-media-item', async (event, filePath) => {
   try {
     const mediaItem = getOrCreateMediaItem(filePath);
@@ -2039,25 +2050,14 @@ ipcMain.on('show-context-menu', (event, payload = {}) => {
   const allLists = getMediaLists();
   const eligibleTargetLists = allLists.filter((list) => Number(list.id) !== Number(currentListId));
   const buildListActionSubmenu = (command) => {
-    if (!mediaItemId) {
-      return [{ label: 'No media item available', enabled: false }];
-    }
-
     const targetLists = command === 'move-media-item-to-list'
       ? (currentListId ? eligibleTargetLists : [])
       : allLists;
+    const unavailableMessage = !mediaItemId ? 'No media item available'
+      : command === 'move-media-item-to-list' && !currentListId ? 'Select a list view first'
+        : targetLists.length === 0 ? 'No other lists available' : null;
 
-    if (command === 'move-media-item-to-list' && !currentListId) {
-      return [{ label: 'Select a list view first', enabled: false }];
-    }
-
-    if (targetLists.length === 0) {
-      return [{ label: 'No other lists available', enabled: false }];
-    }
-
-    return targetLists.map((list) => ({
-      label: `${list.name} (${list.item_count || 0})`,
-      click: () => {
+    return buildRecentListMenu(targetLists, (list) => {
         event.sender.send('context-menu-command', {
           command,
           mediaItemId,
@@ -2066,8 +2066,7 @@ ipcMain.on('show-context-menu', (event, payload = {}) => {
           currentListId,
           currentListName,
         });
-      },
-    }));
+    }, unavailableMessage);
   };
 
   const template = [
@@ -2137,6 +2136,18 @@ ipcMain.on('show-context-menu', (event, payload = {}) => {
     {
       label: 'Add to List',
       submenu: buildListActionSubmenu('add-media-item-to-list'),
+    },
+    {
+      label: 'Remove from Current List',
+      enabled: Boolean(mediaItemId && currentListId),
+      click: () => {
+        event.sender.send('context-menu-command', {
+          command: 'remove-media-item-from-current-list',
+          mediaItemId,
+          currentListId,
+          currentListName,
+        });
+      },
     },
     { type: 'separator' },
     {

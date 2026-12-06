@@ -14,6 +14,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getMediaItemByFilePath: (filePath) => ipcRenderer.invoke('get-media-item-by-file-path', filePath),
   insertScreenshot: (payload) => ipcRenderer.invoke('insert-screenshot', payload),
   getMediaItems: (limit, offset) => ipcRenderer.invoke('get-media-items', limit, offset),
+  getListsForMediaItem: (mediaItemId) => ipcRenderer.invoke('get-lists-for-media-item', mediaItemId),
   getScreenshotsForMediaItem: (mediaItemId, limit) => ipcRenderer.invoke('get-screenshots-for-media-item', mediaItemId, limit),
   getExportedVideosForMediaItem: (mediaItemId) => ipcRenderer.invoke('get-exported-videos-for-media-item', mediaItemId),
   getVideoExportSequences: () => ipcRenderer.invoke('get-video-export-sequences'),
