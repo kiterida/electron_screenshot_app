@@ -44,6 +44,8 @@ import VolumeOffOutlinedIcon from '@mui/icons-material/VolumeOffOutlined';
 import VolumeUpOutlinedIcon from '@mui/icons-material/VolumeUpOutlined';
 import SettingsDialog from './components/SettingsDialog';
 import SearchDialog from './components/SearchDialog';
+import MediaTags from './components/MediaTags';
+import EditMediaItemDialog from './components/EditMediaItemDialog';
 import MediaTableDialog from './components/MediaTableDialog';
 import MediaListsDialog from './components/MediaListsDialog';
 import MediaListTooltip, { MediaImage } from './components/MediaListTooltip';
@@ -100,6 +102,7 @@ function App() {
   const [playerFileSize, setPlayerFileSize] = useState(null);
   const [screenshots, setScreenshots] = useState([]);
   const [exportedVideos, setExportedVideos] = useState([]);
+  const [isDeletingVideoExports, setIsDeletingVideoExports] = useState(false);
   const [exportedSequences, setExportedSequences] = useState([]);
   const [deletingSequenceExportId, setDeletingSequenceExportId] = useState(null);
   const [sequenceExportsRefresh, setSequenceExportsRefresh] = useState(0);
@@ -110,6 +113,8 @@ function App() {
   const [playOnHover, setPlayOnHover] = useState(false);
   const [isMuted, setIsMuted] = useState(true); // New state for audio toggle
   const [showSearch, setShowSearch] = useState(false);
+  const [tagEditorItemId, setTagEditorItemId] = useState(null);
+  const [editingMediaItemId, setEditingMediaItemId] = useState(null);
   const [randomResults, setRandomResults] = useState([]);
   const [randomLoading, setRandomLoading] = useState(false);
   const [topMediaItemScreenshots, setTopMediaItemScreenshots] = useState([]);
@@ -1000,6 +1005,7 @@ function App() {
 
 
   const handleSearchResults = async (searchResults) => {
+    setHasMoreMediaItems(false);
     if (searchResults && searchResults.length > 0) {
       const settings = await window.electronAPI.getAppSettings();
       setMediaItemsLoading(true);
@@ -1012,6 +1018,29 @@ function App() {
       mediaLoadSequenceRef.current = Date.now();
       setMediaItems([]); // or show "No results"
     }
+    showSnackbar(searchResults?.length ? `Found ${searchResults.length} media item${searchResults.length === 1 ? '' : 's'}.` : 'No matching filenames or tags found.', 'info');
+  };
+
+  const handleTagsSaved = (updatedItem) => {
+    setMediaItems((items) => items.map((item) => item.id === updatedItem.id ? { ...item, tags: updatedItem.tags } : item));
+    showSnackbar('Tags saved.', 'success');
+  };
+
+  const handleMediaItemEdited = (updatedItem) => {
+    setMediaItems((items) => items.map((item) => item.id === updatedItem.id ? { ...item, ...updatedItem } : item));
+    setRandomResults((items) => items.map((item) => item.mediaItem?.id === updatedItem.id ? { ...item, mediaItem: updatedItem } : item));
+    setTopMediaItemScreenshots((items) => items.map((item) => item.mediaItem?.id === updatedItem.id ? { ...item, mediaItem: updatedItem } : item));
+    if (topMediaItem?.id === updatedItem.id) {
+      setTopMediaItem(updatedItem);
+      setTopMediaItemName(updatedItem.name);
+    }
+    if (currentMediaItemId === updatedItem.id) {
+      stopSequencePlayback();
+      setDroppedExportParentMediaItemId(null);
+      setVideoPath(updatedItem.file_name);
+    }
+    setHoveredScreenshot(null);
+    showSnackbar('Media item updated.', 'success');
   };
 
   const openMediaItem = async (item, seekSeconds = null) => {
@@ -1707,6 +1736,32 @@ function App() {
     videoRef.current.currentTime = autoGenerateOutPoint;
   };
 
+  const deleteAllVideoExports = async () => {
+    if (isDeletingVideoExports || exportedVideos.length === 0) return;
+    setIsDeletingVideoExports(true);
+    try {
+      const result = await window.electronAPI.deleteListedVideoExports(
+        exportedVideos.map(({ file_path }) => ({ file_path }))
+      );
+      if (result.canceled) return;
+      const deletedPaths = new Set(result.deletedPaths);
+      setExportedVideos((previous) => previous.filter((clip) => !deletedPaths.has(clip.file_path)));
+      if (sequenceClips.some((clip) => deletedPaths.has(clip.file_path))) {
+        setSequencePlaybackIndex(null);
+      }
+      setSequenceClips((previous) => previous.filter((clip) => !deletedPaths.has(clip.file_path)));
+      if (result.failures.length) {
+        showSnackbar(`Deleted ${deletedPaths.size} video exports. ${result.failures.length} could not be deleted; close any players using those files and retry.`, 'warning');
+      } else {
+        showSnackbar(`Deleted ${deletedPaths.size} video export${deletedPaths.size === 1 ? '' : 's'}.`, 'success');
+      }
+    } catch (error) {
+      showSnackbar(error?.message || 'Could not delete video exports.', 'error');
+    } finally {
+      setIsDeletingVideoExports(false);
+    }
+  };
+
   const exportSelectedRange = async () => {
     if (!videoPath || isExportingRange) {
       return;
@@ -1991,6 +2046,10 @@ function App() {
         setPlayOnHover(true);
       } else if (data.command === 'disable-hover') {
         setPlayOnHover(false);
+      } else if (data.command === 'edit-media-item') {
+        setEditingMediaItemId(data.mediaItemId);
+      } else if (data.command === 'edit-media-tags') {
+        setTagEditorItemId(data.mediaItemId);
       } else if (data.command === 'delete-item') {
         try {
           const result = await window.electronAPI.deleteMediaItem(data.id);
@@ -2306,7 +2365,18 @@ function App() {
                   >
                     Show in Explorer
                   </Button>
+                  {!isSequencePlaybackActive && currentMediaItemId && (
+                    <Button size="small" onClick={() => setEditingMediaItemId(currentMediaItemId)}>Edit</Button>
+                  )}
                 </Stack>
+              )}
+              {!isSequencePlaybackActive && currentMediaItemId && (
+                <MediaTags
+                  key={currentMediaItemId}
+                  mediaItemId={currentMediaItemId}
+                  initialTags={mediaItems.find((item) => item.id === currentMediaItemId)?.tags}
+                  onSaved={handleTagsSaved}
+                />
               )}
               {isSequencePlaybackActive && (
                 <div style={{ marginTop: 6, fontSize: 12, color: '#2563eb', fontWeight: 700 }}>
@@ -2697,6 +2767,14 @@ function App() {
                             title="Open the export folder and select the first exported video"
                           >
                             Open in Explorer
+                          </Button>
+                          <Button
+                            variant="outlined"
+                            color="error"
+                            disabled={exportedVideos.length === 0 || isDeletingVideoExports || isExportingSequence}
+                            onClick={deleteAllVideoExports}
+                          >
+                            {isDeletingVideoExports ? 'Deleting…' : 'Delete All'}
                           </Button>
                           <Button
                             variant={isBuildSequenceMode ? 'contained' : 'outlined'}
@@ -3199,9 +3277,10 @@ function App() {
         />
       )}
       {topMediaItemScreenshots.length > 0 && (
-        <div style={{ border: '6px solid #ccc', margin: 0, padding: 0, position: 'relative' }}>
+        <div style={{ margin: 0, padding: 0, position: 'relative' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: 8, gap: 10, flexWrap: 'wrap' }}>
             <strong>{topMediaItemName} Screenshots ({topMediaItemScreenshots.length})</strong>
+            <Button size="small" onClick={() => setEditingMediaItemId(topMediaItem.id)}>Edit</Button>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button
                 onClick={() => {
@@ -3413,7 +3492,7 @@ function App() {
         </div>
       )}
       {showRandomImages && (
-        <div style={{ border: '6px solid #ccc', margin: 0, padding: 0 }}>
+        <div style={{ margin: 0, padding: 0 }}>
           {randomLoading && randomResults.length === 0 && (
             <div style={{ padding: 12, color: '#475569' }}>
               Loading random screenshots...
@@ -3464,10 +3543,27 @@ function App() {
         onClose={() => setShowSearch(false)}
         onSearchResults={handleSearchResults}
       />
+      {tagEditorItemId && (
+        <MediaTags
+          key={tagEditorItemId}
+          mediaItemId={tagEditorItemId}
+          dialogOnly
+          onClose={() => setTagEditorItemId(null)}
+          onSaved={handleTagsSaved}
+        />
+      )}
+      {editingMediaItemId && (
+        <EditMediaItemDialog
+          key={editingMediaItemId}
+          mediaItemId={editingMediaItemId}
+          onClose={() => setEditingMediaItemId(null)}
+          onSaved={handleMediaItemEdited}
+        />
+      )}
       {mediaItems.length > 0 && (
         <>
           {mediaItems.map((item, idx) => (
-            <div key={idx} style={{ border: '6px solid #ccc', margin: 0, padding: 0 }}
+            <div key={item.id} style={{ margin: 0, padding: 0 }}
               onContextMenu={(e) => {
                 e.preventDefault();
                 console.log("onContextMenu: item = ", item);

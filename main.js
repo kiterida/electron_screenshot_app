@@ -386,6 +386,20 @@ function updateMediaItemFilePath(mediaItemId, filePath) {
   return db.prepare('SELECT * FROM media_items WHERE id = ?').get(normalizedMediaItemId);
 }
 
+function editMediaItem({ mediaItemId, linkedPath, name, expectedPath }) {
+  if (!Number.isSafeInteger(mediaItemId) || mediaItemId <= 0) throw new Error('A valid media item is required.');
+  const item = db.prepare('SELECT * FROM media_items WHERE id = ?').get(mediaItemId);
+  if (!item) throw new Error('This media item no longer exists.');
+  if (item.file_name !== expectedPath) throw new Error('The linked file changed. Close and reopen Edit to load the current link.');
+  if (typeof linkedPath !== 'string' || !path.isAbsolute(linkedPath)) throw new Error('Choose an absolute file path.');
+  const cleanName = typeof name === 'string' ? name.trim() : '';
+  if (!cleanName) throw new Error('Enter a name for this media item.');
+  const filePath = linkedPath === item.file_name ? item.file_name : normalizeFilePath(linkedPath);
+  // Only update this existing record; never rename or move the underlying file.
+  db.prepare('UPDATE media_items SET name = ?, file_name = ? WHERE id = ?').run(cleanName, filePath, mediaItemId);
+  return db.prepare('SELECT * FROM media_items WHERE id = ?').get(mediaItemId);
+}
+
 function updateMediaItemDriveLetters(fromDriveLetter, toDriveLetter) {
   const normalizedFrom = String(fromDriveLetter || '').trim().replace(':', '').toUpperCase();
   const normalizedTo = String(toDriveLetter || '').trim().replace(':', '').toUpperCase();
@@ -1378,6 +1392,47 @@ function getExportedSequencesForMediaItem(mediaItemId) {
   `).all(mediaItemId);
 }
 
+async function deleteListedVideoExports(event, clips) {
+  if (!Array.isArray(clips) || clips.some((clip) => typeof clip?.file_path !== 'string' || !path.isAbsolute(clip.file_path))) {
+    throw new Error('A valid list of exported videos is required.');
+  }
+  const files = [...new Set(clips.map((clip) => clip.file_path))];
+  if (!files.length) return { deletedPaths: [], failures: [] };
+  const options = {
+    type: 'warning',
+    title: 'Delete All Video Exports',
+    message: `Delete ${files.length} exported video${files.length === 1 ? '' : 's'}?`,
+    detail: 'The video exports listed in this tab will be permanently deleted from disk and the database. They will also be removed from saved sequence slots. Original media files and completed sequence exports will be kept.',
+    buttons: ['Cancel', 'Confirm Deletion'],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  };
+  const owner = BrowserWindow.fromWebContents(event.sender);
+  const confirmation = await (owner ? dialog.showMessageBox(owner, options) : dialog.showMessageBox(options));
+  if (confirmation.response !== 1) return { canceled: true };
+  const deletedPaths = [];
+  const failures = [];
+  for (const file of files) {
+    try {
+      try {
+        await fs.promises.unlink(file);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      }
+      db.transaction(() => {
+        db.prepare('DELETE FROM video_export_sequence_items WHERE exported_video_id IN (SELECT id FROM exported_videos WHERE file_path = ?)').run(file);
+        db.prepare('DELETE FROM exported_videos WHERE file_path = ?').run(file);
+      })();
+      deletedPaths.push(file);
+    } catch (error) {
+      failures.push({ filePath: file, message: error.message });
+    }
+  }
+  return { deletedPaths, failures };
+}
+
+
 function deleteExportedSequence({ id, deleteFile = false } = {}) {
   if (!Number.isSafeInteger(id) || id <= 0 || typeof deleteFile !== 'boolean') {
     throw new Error('Invalid sequence export deletion request.');
@@ -1899,12 +1954,55 @@ ipcMain.on('open-file-location', (event, filePath) => {
   }
 });
 
-ipcMain.handle('search-media-items', async (event, query) => {
-  const stmt = db.prepare(`
-    SELECT * FROM media_items
-    WHERE name LIKE ?
-  `);
-  return stmt.all(`%${query}%`);
+function parseMediaTags(value) {
+  if (Array.isArray(value)) return value;
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    if (Array.isArray(parsed)) return parsed.filter((tag) => typeof tag === 'string');
+  } catch {}
+  return String(value).split(',').map((tag) => tag.trim()).filter(Boolean);
+}
+
+function saveMediaTags(id, tags) {
+  if (!Number.isSafeInteger(id) || !Array.isArray(tags) || tags.some((tag) => typeof tag !== 'string')) {
+    throw new Error('A media item and a list of tags are required.');
+  }
+  const unique = new Map();
+  for (const tag of tags) {
+    const cleaned = tag.trim();
+    if (!cleaned) continue;
+    if (cleaned.length > 80) throw new Error('Each tag must be 80 characters or fewer.');
+    unique.set(cleaned.toLowerCase(), cleaned);
+  }
+  if (unique.size > 50) throw new Error('Use up to 50 tags per media item.');
+  const result = db.prepare('UPDATE media_items SET tags = ? WHERE id = ?').run(JSON.stringify([...unique.values()]), id);
+  if (!result.changes) throw new Error('This media item no longer exists.');
+  return db.prepare('SELECT * FROM media_items WHERE id = ?').get(id);
+}
+
+function searchMediaItems(request) {
+  const query = typeof request === 'string' ? request : request?.query;
+  const mode = typeof request === 'string' ? 'all' : request?.mode || 'all';
+  if (typeof query !== 'string' || !['all', 'filename', 'tags'].includes(mode)) throw new Error('Invalid search.');
+  const term = query.trim();
+  if (!term) return [];
+  const pattern = `%${term.replace(/[\\%_]/g, '\\$&')}%`;
+  const filenameMatch = "(name LIKE @pattern ESCAPE '\\' OR file_name LIKE @pattern ESCAPE '\\')";
+  const tagMatch = `EXISTS (SELECT 1 FROM json_each(
+    CASE WHEN json_valid(media_items.tags) THEN media_items.tags ELSE json_array(media_items.tags) END
+  ) WHERE type = 'text' AND value LIKE @pattern ESCAPE '\\')`;
+  return db.prepare(`SELECT * FROM media_items WHERE ${mode === 'filename' ? filenameMatch : mode === 'tags' ? tagMatch : `(${filenameMatch} OR ${tagMatch})`} ORDER BY name COLLATE NOCASE, id`).all({ pattern });
+}
+
+ipcMain.handle('search-media-items', (_event, request) => searchMediaItems(request));
+ipcMain.handle('save-media-tags', (_event, { id, tags }) => saveMediaTags(id, tags));
+ipcMain.handle('get-media-tags', () => {
+  const tags = new Map();
+  for (const row of db.prepare("SELECT DISTINCT tags FROM media_items WHERE tags IS NOT NULL AND tags != ''").all()) {
+    for (const tag of parseMediaTags(row.tags)) tags.set(tag.toLowerCase(), tag);
+  }
+  return [...tags.values()].sort((a, b) => a.localeCompare(b));
 });
 
 ipcMain.handle('get-media-item-by-name', (event, name) => {
@@ -1930,6 +2028,24 @@ ipcMain.handle('update-media-item-file-path', (event, { mediaItemId, filePath })
     throw error;
   }
 });
+
+ipcMain.handle('browse-media-item-file', async (event, mediaItemId) => {
+  const item = db.prepare('SELECT * FROM media_items WHERE id = ?').get(mediaItemId);
+  if (!item) throw new Error('This media item no longer exists.');
+  const options = {
+    title: 'Link media item to a file',
+    properties: ['openFile'],
+    defaultPath: item.file_name || undefined,
+    filters: [
+      { name: 'Videos', extensions: ['mp4', 'mkv', 'mov', 'webm', 'wmv', 'avi', 'mpg', 'mpeg', 'm4v'] },
+      { name: 'All Files', extensions: ['*'] },
+    ],
+  };
+  const owner = BrowserWindow.fromWebContents(event.sender);
+  const result = await (owner ? dialog.showOpenDialog(owner, options) : dialog.showOpenDialog(options));
+  return result.canceled ? null : result.filePaths[0] || null;
+});
+ipcMain.handle('edit-media-item', (_event, payload) => editMediaItem(payload));
 
 ipcMain.handle('update-media-item-drive-letters', (event, { fromDriveLetter, toDriveLetter }) => {
   try {
@@ -2179,6 +2295,18 @@ ipcMain.on('show-context-menu', (event, payload = {}) => {
           mediaItemId,
         });
       }
+    },
+    {
+      label: 'Add / Edit Tags',
+      enabled: Boolean(mediaItemId),
+      click: () => {
+        event.sender.send('context-menu-command', { command: 'edit-media-tags', mediaItemId });
+      },
+    },
+    {
+      label: 'Edit Media Item',
+      enabled: Boolean(mediaItemId),
+      click: () => event.sender.send('context-menu-command', { command: 'edit-media-item', mediaItemId }),
     },
     {
       label: 'Move to List',
@@ -2686,6 +2814,7 @@ ipcMain.handle('export-video-sequence', (event, payload) => exportVideoSequence(
 }));
 ipcMain.handle('get-exported-sequences-for-media-item', (_event, mediaItemId) => getExportedSequencesForMediaItem(mediaItemId));
 ipcMain.handle('delete-exported-sequence', (_event, payload) => deleteExportedSequence(payload));
+ipcMain.handle('delete-listed-video-exports', deleteListedVideoExports);
 
 ipcMain.on('open-settings-window', () => {
   openSettingsWindow();
