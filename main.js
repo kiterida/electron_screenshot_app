@@ -548,7 +548,7 @@ function updateMediaItemImageList(mediaItemId, imageList) {
   return db.prepare('SELECT * FROM media_items WHERE id = ?').get(mediaItemId);
 }
 
-function deleteMediaItem(mediaItemId) {
+function getMediaItemDeletionDetails(mediaItemId) {
   const normalizedMediaItemId = Number(mediaItemId);
   if (!Number.isInteger(normalizedMediaItemId) || normalizedMediaItemId <= 0) {
     throw new Error('A valid media item is required.');
@@ -560,26 +560,40 @@ function deleteMediaItem(mediaItemId) {
     WHERE media_item_id = ?
   `).all(normalizedMediaItemId);
 
+  const item = db.prepare('SELECT * FROM media_items WHERE id = ?').get(normalizedMediaItemId);
+  if (!item) throw new Error('This media item no longer exists.');
+  return { item, screenshots, videos: getExportedVideosForMediaItem(normalizedMediaItemId), sequences: getExportedSequencesForMediaItem(normalizedMediaItemId) };
+}
+
+function deleteMediaItem(mediaItemId, details = getMediaItemDeletionDetails(mediaItemId)) {
+  const normalizedMediaItemId = Number(mediaItemId);
+  const { screenshots, videos, sequences } = details;
+  for (const filePath of new Set([...screenshots, ...videos, ...sequences].map(row => row.file_path))) {
+    try {
+      fs.unlinkSync(filePath);
+    } catch (error) {
+      if (error.code !== 'ENOENT') {
+        throw new Error(`Could not delete ${filePath}. Some files may already have been deleted. Database records were kept; close any video using this file and retry. ${error.message}`);
+      }
+    }
+  }
   const deleteTransaction = db.transaction(() => {
+    for (const sequence of sequences) {
+      db.prepare('DELETE FROM exported_sequence_media_items WHERE exported_sequence_id = ?').run(sequence.id);
+      db.prepare('DELETE FROM exported_sequences WHERE id = ?').run(sequence.id);
+    }
+    db.prepare('DELETE FROM exported_videos WHERE media_item_id = ?').run(normalizedMediaItemId);
     db.prepare('DELETE FROM screenshots WHERE media_item_id = ?').run(normalizedMediaItemId);
     db.prepare('DELETE FROM media_items WHERE id = ?').run(normalizedMediaItemId);
   });
 
   deleteTransaction();
 
-  screenshots.forEach((row) => {
-    try {
-      if (row.file_path && fs.existsSync(row.file_path)) {
-        fs.unlinkSync(row.file_path);
-      }
-    } catch (error) {
-      console.warn(`Failed to delete screenshot file: ${row.file_path}`, error);
-    }
-  });
-
   return {
     deletedMediaItemId: normalizedMediaItemId,
     deletedScreenshotCount: screenshots.length,
+    deletedVideoExportCount: videos.length,
+    deletedSequenceExportCount: sequences.length,
   };
 }
 
@@ -1552,11 +1566,21 @@ ipcMain.handle('get-screenshot-folder', async (event, videoPath) => {
   return resolveScreenshotFolder(videoPath);
 });
 
+ipcMain.handle('get-media-file-size', async (_event, filePath) => {
+  if (typeof filePath !== 'string' || !filePath) return null;
+  try {
+    const stats = await fs.promises.stat(filePath);
+    return stats.isFile() ? stats.size : null;
+  } catch {
+    return null;
+  }
+});
+
 ipcMain.on('open-video-dialog', async (event) => {
   const result = await dialog.showOpenDialog({
     properties: ['openFile'],
     filters: [
-      { name: 'Videos', extensions: ['mp4', 'webm', 'mov', 'wmv'] },
+      { name: 'Videos', extensions: ['mp4', 'webm', 'mov', 'wmv', 'mkv'] },
     ],
   });
 
@@ -1818,7 +1842,34 @@ ipcMain.handle('read-screenshots', async (event, folder, videoFilename, imageCou
 
 ipcMain.handle('delete-media-item', async (event, id) => {
   try {
-    return deleteMediaItem(id);
+    const details = getMediaItemDeletionDetails(id);
+    const { item, screenshots, videos, sequences } = details;
+    const options = {
+      type: 'warning',
+      title: 'Delete Media Item',
+      message: 'The following items will be deleted.',
+      detail: [
+        item.file_name || item.name || item.file_path,
+        `${screenshots.length} screenshot${screenshots.length === 1 ? '' : 's'}`,
+        `${videos.length} video export${videos.length === 1 ? '' : 's'}`,
+        `${sequences.length} sequence export${sequences.length === 1 ? '' : 's'}`,
+        '',
+        'The media item will be removed from the database. The original media file will be kept.',
+        'The listed screenshots and exports will be permanently deleted from disk.',
+        ...(sequences.length ? ['Sequence exports will also be removed from any other media items they are linked to.'] : []),
+      ].join('\n'),
+      buttons: ['Cancel', 'Proceed with deletion'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    };
+    const owner = BrowserWindow.fromWebContents(event.sender);
+    const confirmation = await (owner ? dialog.showMessageBox(owner, options) : dialog.showMessageBox(options));
+    if (confirmation.response !== 1) return { canceled: true };
+    if (JSON.stringify(getMediaItemDeletionDetails(id)) !== JSON.stringify(details)) {
+      throw new Error('The media item or its files changed. Please choose Delete Item again to review the updated counts.');
+    }
+    return deleteMediaItem(id, details);
   } catch (error) {
     console.error('Failed to delete media item:', error);
     throw error;
@@ -2348,7 +2399,7 @@ function openSettingsWindow() {
   }
 }
 
-async function exportVideoRange({ inputPath, mediaItemId, startSeconds, endSeconds }) {
+async function exportVideoRange({ inputPath, mediaItemId, startSeconds, endSeconds }, reportProgress = () => {}) {
   if (!inputPath || !fs.existsSync(inputPath)) {
     throw new Error('The source video could not be found.');
   }
@@ -2387,8 +2438,8 @@ async function exportVideoRange({ inputPath, mediaItemId, startSeconds, endSecon
     duplicateIndex += 1;
   }
 
-  await new Promise((resolve, reject) => {
-    execFile(
+  reportProgress({ percent: 0, status: 'Exporting selected range' });
+  await runSequenceTool(
       ffmpegExecutable,
       [
         '-y',
@@ -2404,18 +2455,14 @@ async function exportVideoRange({ inputPath, mediaItemId, startSeconds, endSecon
         'aac',
         outputPath,
       ],
-      (error, stdout, stderr) => {
-        if (error) {
-          reject(new Error(stderr || stdout || error.message));
-          return;
-        }
-
-        resolve();
-      }
-    );
-  });
+      (seconds) => reportProgress({
+        percent: Math.min(99, Math.max(0, Math.floor(seconds / (resolvedEnd - resolvedStart) * 100))),
+        status: 'Exporting selected range',
+      })
+  );
 
   const exportedVideo = insertExportedVideo(mediaItemId, outputPath, resolvedStart, resolvedEnd);
+  reportProgress({ percent: 100, status: 'Range export complete' });
 
   return {
     canceled: false,
@@ -2434,7 +2481,7 @@ function runSequenceTool(executable, args, onProgress) {
     const child = execFile(executable, toolArgs, { windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
       clearTimeout(watchdog);
       if (stalled) {
-        reject(new Error('Sequence export stopped because no progress was made for 3 minutes. Please retry; check that the source files and export drive are accessible.'));
+        reject(new Error('Export stopped because no progress was made for 3 minutes. Please retry; check that the source files and export drive are accessible.'));
         return;
       }
       if (error) {
@@ -2521,10 +2568,29 @@ async function exportVideoSequence({ exportedVideoIds, name, playbackSpeeds, slo
   const temporaryFiles = [];
   try {
     const ffprobe = path.join(path.dirname(ffmpegExecutable), 'ffprobe.exe');
+    const metadataList = [];
+    for (const clip of clips) {
+      metadataList.push(JSON.parse(await runSequenceTool(ffprobe, ['-v', 'error', '-show_streams', '-show_format', '-show_data', '-of', 'json', clip.file_path])));
+    }
+    // Stream copying requires matching stream layouts and codec configuration.
+    // Otherwise retain normalization (including silence for clips without audio).
+    const streamSignature = (metadata) => JSON.stringify(metadata.streams.map((stream) =>
+      ['codec_type', 'codec_name', 'profile', 'level', 'codec_tag_string', 'time_base',
+        'width', 'height', 'pix_fmt', 'sample_aspect_ratio', 'r_frame_rate',
+        'sample_fmt', 'sample_rate', 'channels', 'channel_layout', 'extradata']
+        .map((key) => stream[key] ?? null)));
+    const firstStreams = metadataList[0].streams;
+    const canCopy = speeds.every((speed) => speed === 1)
+      && ranges.every((range) => range.inSeconds === 0 && range.outSeconds === null)
+      && firstStreams.filter((stream) => stream.codec_type === 'video').length === 1
+      && firstStreams.filter((stream) => stream.codec_type === 'audio').length <= 1
+      && firstStreams.every((stream) => (stream.codec_type === 'video' && stream.codec_name === 'h264')
+        || (stream.codec_type === 'audio' && stream.codec_name === 'aac'))
+      && metadataList.every((metadata) => streamSignature(metadata) === streamSignature(metadataList[0]));
     let dimensions;
-    for (let index = 0; index < clips.length; index += 1) {
+    for (let index = 0; !canCopy && index < clips.length; index += 1) {
       reportProgress({ stage: 'clip', clip: index + 1, total: clips.length, percent: 0 });
-      const metadata = JSON.parse(await runSequenceTool(ffprobe, ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', clips[index].file_path]));
+      const metadata = metadataList[index];
       const video = metadata.streams.find((stream) => stream.codec_type === 'video');
       if (!video) throw new Error(`Clip ${index + 1} has no video stream.`);
       const duration = Number(video.duration || metadata.format?.duration);
@@ -2566,12 +2632,14 @@ async function exportVideoSequence({ exportedVideoIds, name, playbackSpeeds, slo
     }
     const manifest = path.join(tempFolder, 'clips.ffconcat');
     temporaryFiles.push(manifest);
-    fs.writeFileSync(manifest, 'ffconcat version 1.0\n' + clips.map((_clip, index) => `file '${index}.mp4'`).join('\n'));
+    const concatPath = (file) => file.replace(/\\/g, '/').replace(/'/g, "'\\''");
+    fs.writeFileSync(manifest, 'ffconcat version 1.0\n' + clips.map((clip, index) =>
+      `file '${canCopy ? concatPath(path.resolve(clip.file_path)) : `${index}.mp4`}'`).join('\n'));
     const combinedPath = path.join(tempFolder, 'combined.mp4');
     temporaryFiles.push(combinedPath);
     reportProgress({ stage: 'joining' });
     await runSequenceTool(ffmpegExecutable, [
-      '-hide_banner', '-loglevel', 'error', '-nostdin', '-n', '-f', 'concat', '-safe', '1', '-i', manifest,
+      '-hide_banner', '-loglevel', 'error', '-nostdin', '-n', '-f', 'concat', '-safe', canCopy ? '0' : '1', '-i', manifest,
       '-c', 'copy', '-movflags', '+faststart', combinedPath,
     ], () => {});
     let outputPath = path.join(exportFolder, `${baseName}.mp4`);
@@ -2636,7 +2704,9 @@ ipcMain.on('set-video-player-visibility', (event, isVisible) => {
 
 ipcMain.handle('export-video-range', async (event, payload) => {
   try {
-    return await exportVideoRange(payload);
+    return await exportVideoRange(payload, (progress) => {
+      if (!event.sender.isDestroyed()) event.sender.send('range-export-progress', progress);
+    });
   } catch (error) {
     console.error('Failed to export video range:', error);
     throw error;

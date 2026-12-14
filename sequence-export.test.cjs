@@ -108,8 +108,22 @@ test('sequence export joins ordered clips, handles silent clips, and cleans up',
       assert.ok(pixel[channel] > 150, `Unexpected clip color at ${time}`);
     }
     assert.deepEqual(fs.readdirSync(path.join(root, 'exported_sequences')), [path.basename(result.outputPath)]);
+    const copyProgress = [];
+    const copied = await context.exportVideoSequence({ exportedVideoIds: [1, 1], name: 'Direct merge' }, (progress) => copyProgress.push(progress));
+    outputs.push(copied.outputPath);
+    assert.ok(copyProgress.some((progress) => progress.stage === 'joining'));
+    assert.ok(!copyProgress.some((progress) => progress.stage === 'clip'), 'Unmodified matching clips should skip processing');
+    const copiedMetadata = JSON.parse(execFileSync(ffprobe, ['-v', 'error', '-show_format', '-of', 'json', copied.outputPath], { encoding: 'utf8', windowsHide: true }));
+    assert.ok(Math.abs(Number(copiedMetadata.format.duration) - 1) < 0.2);
+    execFileSync(ffmpegExecutable, ['-v', 'error', '-xerror', '-i', copied.outputPath, '-f', 'null', '-'], { windowsHide: true });
+    const trimProgress = [];
+    const normalSpeedTrim = await context.exportVideoSequence({ exportedVideoIds: [1], slotRanges: [{ inSeconds: 0, outSeconds: 0.25 }] }, (progress) => trimProgress.push(progress));
+    outputs.push(normalSpeedTrim.outputPath);
+    assert.ok(trimProgress.some((progress) => progress.stage === 'clip'), 'Trimming must retain processing even at normal speed');
     for (const speed of [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.25, 1.5, 2]) {
-      const speedResult = await context.exportVideoSequence({ exportedVideoIds: [1, 2], playbackSpeeds: [speed, speed], name: `Speed ${speed}` });
+      const progressEvents = [];
+      const speedResult = await context.exportVideoSequence({ exportedVideoIds: [1, 2], playbackSpeeds: [speed, speed], name: `Speed ${speed}` }, (progress) => progressEvents.push(progress));
+      assert.ok(progressEvents.some((progress) => progress.stage === 'clip'), 'Incompatible clips must retain normalization');
       outputs.push(speedResult.outputPath);
       const probe = JSON.parse(execFileSync(ffprobe, ['-v', 'error', '-show_format', '-of', 'json', speedResult.outputPath], { encoding: 'utf8', windowsHide: true }));
       assert.ok(Math.abs(Number(probe.format.duration) - 1 / speed) < 0.25, `Wrong duration at speed ${speed}: ${probe.format.duration}`);

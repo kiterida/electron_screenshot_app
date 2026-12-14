@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   selectScreenshotFolder: () => ipcRenderer.invoke('select-screenshot-folder'),
   getScreenshotFolder: (videoPath) => ipcRenderer.invoke('get-screenshot-folder', videoPath),
   openVideoDialog: () => ipcRenderer.send('open-video-dialog'),
+  getMediaFileSize: (filePath) => ipcRenderer.invoke('get-media-file-size', filePath),
   onVideoSelected: (callback) => ipcRenderer.on('video-selected', (event, path) => callback(path)),
   saveScreenshot: (filePath, buffer) => ipcRenderer.invoke('save-screenshot', { filePath, buffer }),
   addMediaItem: (item) => ipcRenderer.invoke('add-media-item', item),
@@ -53,6 +54,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   setVideoPlayerVisibility: (isVisible) => ipcRenderer.send('set-video-player-visibility', isVisible),
   onVideoPlayerVisibilityChanged: (callback) => ipcRenderer.on('video-player-visibility-changed', (event, isVisible) => callback(isVisible)),
   exportVideoRange: (payload) => ipcRenderer.invoke('export-video-range', payload),
+  onRangeExportProgress: (callback) => {
+    const listener = (_event, progress) => callback(progress);
+    ipcRenderer.on('range-export-progress', listener);
+    return () => ipcRenderer.removeListener('range-export-progress', listener);
+  },
   exportVideoSequence: (payload) => ipcRenderer.invoke('export-video-sequence', payload),
   onSequenceExportProgress: (callback) => {
     const listener = (_event, progress) => callback(progress);

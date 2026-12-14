@@ -56,6 +56,13 @@ function formatTime(seconds) {
   return `${pad(h)}-${pad(m)}-${pad(s)}`;
 }
 
+function formatFileSize(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return 'Unavailable';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const unitIndex = bytes === 0 ? 0 : Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return `${(bytes / (1024 ** unitIndex)).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${units[unitIndex]}`;
+}
+
 function sortExportedVideosByRange(videos) {
   return [...videos].sort((a, b) => {
     const startDiff = (a.start_seconds ?? 0) - (b.start_seconds ?? 0);
@@ -90,6 +97,7 @@ function App() {
   const exportedVideosGridRef = useRef(null);
   const sequenceAutoPlayPendingRef = useRef(false);
   const [videoPath, setVideoPath] = useState(null);
+  const [playerFileSize, setPlayerFileSize] = useState(null);
   const [screenshots, setScreenshots] = useState([]);
   const [exportedVideos, setExportedVideos] = useState([]);
   const [exportedSequences, setExportedSequences] = useState([]);
@@ -140,6 +148,9 @@ function App() {
   const [isSequenceBuilderMinimized, setIsSequenceBuilderMinimized] = useState(false);
   const [sequenceClips, setSequenceClips] = useState([]);
   const [isExportingSequence, setIsExportingSequence] = useState(false);
+  const [isExportingRange, setIsExportingRange] = useState(false);
+  const [rangeExportProgress, setRangeExportProgress] = useState(null);
+  useEffect(() => window.electronAPI.onRangeExportProgress(setRangeExportProgress), []);
   const [sequenceExportProgress, setSequenceExportProgress] = useState(null);
   useEffect(() => window.electronAPI.onSequenceExportProgress(setSequenceExportProgress), []);
   const [saveLoadDialogOpen, setSaveLoadDialogOpen] = useState(false);
@@ -195,6 +206,24 @@ function App() {
   const slomoRateOptions = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
   const slotSpeedOptions = [0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1, 1.25, 1.5, 2];
   const currentSlotSpeed = sequenceClips[sequencePlaybackIndex]?.playback_speed ?? 1;
+
+  useEffect(() => {
+    let cancelled = false;
+    setPlayerFileSize(null);
+    if (playerSourcePath) {
+      const loadFileSize = async () => {
+        let bytes = null;
+        try {
+          bytes = await window.electronAPI.getMediaFileSize(playerSourcePath);
+        } catch {
+          // Keep playback available when file metadata cannot be read.
+        }
+        if (!cancelled) setPlayerFileSize({ path: playerSourcePath, bytes });
+      };
+      loadFileSize();
+    }
+    return () => { cancelled = true; };
+  }, [playerSourcePath]);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -1679,7 +1708,7 @@ function App() {
   };
 
   const exportSelectedRange = async () => {
-    if (!videoPath) {
+    if (!videoPath || isExportingRange) {
       return;
     }
 
@@ -1688,6 +1717,8 @@ function App() {
       return;
     }
 
+    setIsExportingRange(true);
+    setRangeExportProgress({ percent: 0, status: 'Preparing range export' });
     try {
       const mediaItem = currentMediaItemId
         ? { id: currentMediaItemId }
@@ -1704,6 +1735,7 @@ function App() {
       });
 
       if (result?.canceled) {
+        setRangeExportProgress(null);
         return;
       }
 
@@ -1720,7 +1752,10 @@ function App() {
       showSnackbar(`Exported selected range to ${result.outputPath}`, 'success');
     } catch (error) {
       console.error('exportSelectedRange failed:', error);
+      setRangeExportProgress({ percent: 0, status: 'Range export failed', error: true });
       showSnackbar('Failed to export the selected video range.', 'error');
+    } finally {
+      setIsExportingRange(false);
     }
   };
 
@@ -1957,10 +1992,19 @@ function App() {
       } else if (data.command === 'disable-hover') {
         setPlayOnHover(false);
       } else if (data.command === 'delete-item') {
-        const confirmed = window.confirm('Are you sure you want to delete this item?');
-        if (confirmed) {
-          await window.electronAPI.deleteMediaItem(data.id);
-          setMediaItems((prev) => prev.filter(item => item.id !== data.id));
+        try {
+          const result = await window.electronAPI.deleteMediaItem(data.id);
+          if (result.canceled) return;
+          const deletedId = result.deletedMediaItemId;
+          setMediaItems((prev) => prev.filter(item => item.id !== deletedId));
+          setRandomResults((prev) => prev.filter(item => item.media_item_id !== deletedId));
+          setScreenshots((prev) => prev.filter(item => item.media_item_id !== deletedId));
+          setExportedVideos((prev) => prev.filter(item => item.media_item_id !== deletedId));
+          setSequenceClips((prev) => prev.filter(item => item.media_item_id !== deletedId));
+          setSequenceExportsRefresh((value) => value + 1);
+          showSnackbar('Media item, screenshots and exports deleted.', 'success');
+        } catch (error) {
+          showSnackbar(error?.message || 'Could not delete the media item.', 'error');
         }
       } else if (data.command == "open-settings-window") {
         setSettingsOpen(true);
@@ -2250,6 +2294,20 @@ function App() {
               >
                 {playerSourcePath}
               </div>
+              {playerSourcePath && (
+                <Stack direction="row" spacing={1} useFlexGap sx={{ mt: 0.5, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <Typography component="span" sx={{ fontSize: 13, color: '#475569' }}>
+                    File size: {playerFileSize?.path === playerSourcePath ? formatFileSize(playerFileSize.bytes) : 'Loading...'}
+                  </Typography>
+                  <Button
+                    size="small"
+                    startIcon={<FolderOpenOutlinedIcon />}
+                    onClick={() => window.electronAPI.openFileLocation(playerSourcePath)}
+                  >
+                    Show in Explorer
+                  </Button>
+                </Stack>
+              )}
               {isSequencePlaybackActive && (
                 <div style={{ marginTop: 6, fontSize: 12, color: '#2563eb', fontWeight: 700 }}>
                   Sequence playback {sequencePlaybackIndex + 1} of {sequenceClips.length}
@@ -2488,6 +2546,7 @@ function App() {
                       color="success"
                       onClick={exportSelectedRange}
                       disabled={
+                        isExportingRange ||
                         isSequencePlaybackActive ||
                         autoGenerateInPoint == null ||
                         autoGenerateOutPoint == null ||
@@ -2508,6 +2567,22 @@ function App() {
                 />
               )}
             </Stack>
+
+            {rangeExportProgress && (
+              <Box sx={{ mt: 1 }} role="status" aria-live="polite">
+                <Typography variant="caption" color={rangeExportProgress.error ? 'error' : 'text.secondary'}>
+                  {rangeExportProgress.status}{!rangeExportProgress.error && ` — ${rangeExportProgress.percent}%`}
+                </Typography>
+                {!rangeExportProgress.error && (
+                  <LinearProgress
+                    variant="determinate"
+                    value={rangeExportProgress.percent}
+                    aria-label="Selected range export progress"
+                    sx={{ mt: 0.5, borderRadius: 1 }}
+                  />
+                )}
+              </Box>
+            )}
 
             <div style={{ marginTop: 18 }}>
               <Box
